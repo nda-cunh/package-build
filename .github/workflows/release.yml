@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-linux:
     strategy:
       fail-fast: false
       matrix:
@@ -19,6 +19,64 @@ jobs:
             arch: amd64-linux
           - runner: ubuntu-24.04-arm
             arch: arm64-linux
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git make zstd valac ninja-build fakeroot pipx \
+            pkg-config libglib2.0-dev glib-networking libglib2.0-dev-bin \
+            libgtk-4-dev libadwaita-1-dev
+          pipx install meson
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          meson --version
+
+      - name: Run build.sh
+        run: |
+          chmod +x build.sh
+          ./build.sh 2>&1 | tee build.log
+          build_dir=$(grep -m1 'Created temporary directory:' build.log | sed 's/^.*: //')
+          if [ -z "$build_dir" ] || [ ! -d "$build_dir" ]; then
+            echo "could not determine the build directory from build.log" >&2
+            exit 1
+          fi
+          echo "BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
+
+      - name: Collect the packages
+        run: |
+          mkdir -p dist
+          found=0
+          for pkg in "$BUILD_DIR"/*.suprapack; do
+            [ -e "$pkg" ] || continue
+            mv "$pkg" dist/
+            found=1
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "no .suprapack was produced for ${{ matrix.arch }}" >&2
+            exit 1
+          fi
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: suprapack-${{ matrix.arch }}
+          path: dist/*.suprapack
+          if-no-files-found: error
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - runner: macos-15
             arch: arm64-darwin
           - runner: macos-15-intel
@@ -28,66 +86,29 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install build dependencies
-        if: runner.os == 'macOS'
         run: |
           brew install vala pygobject3 gobject-introspection meson ninja zstd glib-networking glib gtk4 libadwaita pkg-config fakeroot
 
       - name: Run build.sh
         run: |
           chmod +x build.sh
-
-          if [ "$(uname -s)" = "Linux" ]; then
-            docker run --rm \
-              -v "$GITHUB_WORKSPACE:/workspace" \
-              -w /workspace \
-              ubuntu:22.04 \
-              bash -o pipefail -c '
-                export DEBIAN_FRONTEND=noninteractive
-                apt-get update
-                apt-get install -y --no-install-recommends \
-                  ca-certificates git make zstd valac ninja-build fakeroot pipx \
-                  pkg-config libglib2.0-dev glib-networking libglib2.0-dev-bin \
-                  libgtk-4-dev libadwaita-1-dev
-                pipx install meson
-                export PATH="/root/.local/bin:$PATH"
-                meson --version
-                bash ./build.sh 2>&1 | tee build.log
-                build_dir=$(grep -m1 "Created temporary directory:" build.log | sed "s/^.*: //")
-                if [ -z "$build_dir" ] || [ ! -d "$build_dir" ]; then
-                  echo "could not determine the build directory from build.log" >&2
-                  exit 1
-                fi
-                mkdir -p dist
-                cp "$build_dir"/*.suprapack dist/
-              '
-          else
-            ./build.sh 2>&1 | tee build.log
-            build_dir=$(grep -m1 'Created temporary directory:' build.log | sed 's/^.*: //')
-            if [ -z "$build_dir" ] || [ ! -d "$build_dir" ]; then
-              echo "could not determine the build directory from build.log" >&2
-              exit 1
-            fi
-            echo "BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
+          ./build.sh 2>&1 | tee build.log
+          build_dir=$(grep -m1 'Created temporary directory:' build.log | sed 's/^.*: //')
+          if [ -z "$build_dir" ] || [ ! -d "$build_dir" ]; then
+            echo "could not determine the build directory from build.log" >&2
+            exit 1
           fi
+          echo "BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
 
       - name: Collect the packages
         run: |
           mkdir -p dist
           found=0
-
-          if [ "$(uname -s)" = "Linux" ]; then
-            for pkg in dist/*.suprapack; do
-              [ -e "$pkg" ] || continue
-              found=1
-            done
-          else
-            for pkg in "$BUILD_DIR"/*.suprapack; do
-              [ -e "$pkg" ] || continue
-              mv "$pkg" dist/
-              found=1
-            done
-          fi
-
+          for pkg in "$BUILD_DIR"/*.suprapack; do
+            [ -e "$pkg" ] || continue
+            mv "$pkg" dist/
+            found=1
+          done
           if [ "$found" -eq 0 ]; then
             echo "no .suprapack was produced for ${{ matrix.arch }}" >&2
             exit 1
@@ -101,7 +122,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [build-linux, build-macos]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     steps:
