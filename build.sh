@@ -17,11 +17,14 @@ main() {
 	git clone https://gitlab.com/nda-cunh/makeheader.git makeheader --depth 1
 	git clone https://gitlab.com/nda-cunh/supravim supravim --depth 1
 	git clone https://gitlab.com/nda-cunh/supravim-gui supravim-gui --depth 1
+	git clone https://github.com/nda-cunh/supracommit supracommit --depth 1
 
 	create_package supramake
 	create_package suprabear
 	create_package makeheader
 	create_package supravim
+	create_package supracommit
+
 	$SUPRAPACK_PATH install $path_build/*.suprapack --yes
 	source "$HOME/.suprapack_profile"
 	create_package supravim-gui
