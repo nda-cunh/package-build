@@ -72,16 +72,14 @@ jobs:
           path: dist/*.suprapack
           if-no-files-found: error
 
-  build-macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64-darwin
-          - runner: macos-15-intel
-            arch: amd64-darwin
-    runs-on: ${{ matrix.runner }}
+  # macOS Apple Silicon : Homebrew a encore des bottles, build natif classique
+  build-macos-arm:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ANALYTICS: 1
     steps:
       - uses: actions/checkout@v7
 
@@ -91,6 +89,7 @@ jobs:
 
       - name: Run build.sh
         run: |
+          set -o pipefail
           chmod +x build.sh
           ./build.sh 2>&1 | tee build.log
           build_dir=$(grep -m1 'Created temporary directory:' build.log | sed 's/^.*: //')
@@ -110,20 +109,133 @@ jobs:
             found=1
           done
           if [ "$found" -eq 0 ]; then
-            echo "no .suprapack was produced for ${{ matrix.arch }}" >&2
+            echo "no .suprapack was produced for arm64-darwin" >&2
             exit 1
           fi
           ls -lh dist/
 
       - uses: actions/upload-artifact@v7
         with:
-          name: suprapack-${{ matrix.arch }}
+          name: suprapack-arm64-darwin
+          path: dist/*.suprapack
+          if-no-files-found: error
+
+  # macOS Intel : Homebrew n'a plus de bottles x86_64, donc on cross-compile
+  # depuis un runner arm64 (Rosetta) avec les libs x86_64 de conda-forge.
+  # Best effort : un echec ici ne bloque pas la release.
+  build-macos-intel:
+    runs-on: macos-15
+    continue-on-error: true
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rosetta and fakeroot
+        run: |
+          softwareupdate --install-rosetta --agree-to-license || true
+          brew install fakeroot
+
+      - name: Setup conda-forge environment (osx-64)
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: intel
+          init-shell: bash
+          cache-environment: true
+          create-args: >-
+            --platform osx-64
+            vala meson ninja glib glib-networking gtk4 libadwaita
+            pkg-config zstd zlib make git
+
+      - name: Sanity check (x86_64 toolchain)
+        shell: bash -el {0}
+        run: |
+          echo "CONDA_PREFIX=$CONDA_PREFIX"
+          export PKG_CONFIG_PATH="$CONDA_PREFIX/lib/pkgconfig:$CONDA_PREFIX/share/pkgconfig:$PKG_CONFIG_PATH"
+          arch -x86_64 bash -c '
+            uname -m
+            valac --version
+            meson --version
+            pkg-config --modversion gtk4 libadwaita-1
+          '
+          echo "--- versions glib vues par pkg-config ---"
+          arch -x86_64 bash -c '
+            for p in glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 gthread-2.0; do
+              printf "%s: " "$p"; pkg-config --modversion "$p" 2>&1
+            done
+            echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH"
+          '
+          echo "--- libs glib/gio presentes (dynamique .dylib / statique .a) ---"
+          ls "$CONDA_PREFIX"/lib/libglib-2.0* "$CONDA_PREFIX"/lib/libgio-2.0* 2>&1 || true
+          echo "--- mini test Meson: dependances de BrainLib, dynamique puis static: true ---"
+          mkdir -p /tmp/t && cd /tmp/t
+          printf '%s\n' \
+            "project('t', 'c')" \
+            "foreach d : ['glib-2.0', 'gobject-2.0', 'gio-2.0']" \
+            "  dependency(d, required: false)" \
+            "  dependency(d, static: true, required: false)" \
+            "endforeach" > meson.build
+          arch -x86_64 meson setup b --wrap-mode=nofallback 2>&1 | grep -i 'dependency' || true
+          cd "$GITHUB_WORKSPACE"
+          echo "--- vapi gtk4 / libadwaita (necessaires a valac) ---"
+          find "$CONDA_PREFIX/share" \( -name 'libadwaita-1.vapi' -o -name 'gtk4.vapi' \) \
+            || echo "WARNING: vapi introuvable"
+
+      - name: Run build.sh (x86_64 under Rosetta)
+        shell: bash -el {0}
+        run: |
+          set -o pipefail
+          export PKG_CONFIG_PATH="$CONDA_PREFIX/lib/pkgconfig:$CONDA_PREFIX/share/pkgconfig:$PKG_CONFIG_PATH"
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH"
+          chmod +x build.sh
+          arch -x86_64 ./build.sh 2>&1 | tee build.log
+          build_dir=$(grep -m1 'Created temporary directory:' build.log | sed 's/^.*: //')
+          if [ -z "$build_dir" ] || [ ! -d "$build_dir" ]; then
+            echo "could not determine the build directory from build.log" >&2
+            exit 1
+          fi
+          echo "BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
+
+      - name: Show architecture and linked libraries
+        run: |
+          find "$BUILD_DIR" -path '*/usr/bin/*' -type f | while read -r f; do
+            echo "== $f"
+            file "$f" | head -n 1
+            otool -L "$f" | tail -n +2
+          done || true
+
+      - name: Collect the packages
+        run: |
+          mkdir -p dist
+          found=0
+          for pkg in "$BUILD_DIR"/*.suprapack; do
+            [ -e "$pkg" ] || continue
+            mv "$pkg" dist/
+            found=1
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "no .suprapack was produced for amd64-darwin" >&2
+            exit 1
+          fi
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: suprapack-amd64-darwin
           path: dist/*.suprapack
           if-no-files-found: error
 
   release:
-    needs: [build-linux, build-macos]
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build-linux, build-macos-arm, build-macos-intel]
+    # Intel est best effort : la release part meme s'il a echoue
+    if: >-
+      ${{ !cancelled()
+          && startsWith(github.ref, 'refs/tags/')
+          && needs.build-linux.result == 'success'
+          && needs.build-macos-arm.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8

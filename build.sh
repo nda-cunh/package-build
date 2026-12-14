@@ -58,7 +58,7 @@ create_package() {
 
 check_dependencies() {
 	missing_commands=""
-	for cmd in git make zstd valac meson ninja fakeroot; do
+	for cmd in git make zstd valac meson ninja; do
 		if ! command -v "$cmd" >/dev/null 2>&1; then
 			missing_commands="$missing_commands $cmd"
 		fi
@@ -86,7 +86,11 @@ init_meson_path() {
 	OS=$(uname -s)
 	MESON_CMD='meson build --prefix=/usr --libdir=lib --buildtype=release -Dsuprapack=true --strip'
 	if [ $OS = "Darwin" ]; then
-		MESON_CMD="$MESON_CMD -Dc_link_args='-Wl,-rpath,"@loader_path/../lib"'"
+		if [ "$(uname -m)" = "x86_64" ]; then
+			MESON_CMD="$MESON_CMD -Dc_link_args='-Wl,-rpath,@loader_path/../lib,-rpath,/usr/local/lib,-rpath,/usr/local/opt/gettext/lib'"
+		else
+			MESON_CMD="$MESON_CMD -Dc_link_args='-Wl,-rpath,@loader_path/../lib'"
+		fi
 		# On MacOs check if Homebrew is installed and install required packages
 		if ! command -v brew >/dev/null 2>&1; then
 			printf '\033[95;1m[Error]:\033[0m Homebrew is not installed. Please install it from https://brew.sh/\n'
