@@ -1,5 +1,5 @@
 #!/bin/sh
-# 6.85.0
+# 6.86.0
 
 main() {
 	init_meson_path
